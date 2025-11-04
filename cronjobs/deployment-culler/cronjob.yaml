@@ -1,0 +1,88 @@
+kind: CronJob
+apiVersion: batch/v1
+metadata:
+  name: deployment-culler
+  labels:
+    component.opendatahub.io/name: deployment-culler
+    opendatahub.io/component: 'true'
+    opendatahub.io/modified: 'false'
+spec:
+  schedule: '0 * * * *'   # ⏰ Run every 1 hour (at minute 0)
+  startingDeadlineSeconds: 200
+  concurrencyPolicy: Replace
+  suspend: false
+  jobTemplate:
+    metadata:
+      labels:
+        component.opendatahub.io/name: deployment-culler
+        opendatahub.io/component: 'true'
+    spec:
+      template:
+        metadata:
+          labels:
+            component.opendatahub.io/name: deployment-culler
+            opendatahub.io/component: 'true'
+            parent: deployment-culler
+        spec:
+          restartPolicy: Never
+          serviceAccountName: deployment-culler
+          schedulerName: default-scheduler
+          terminationGracePeriodSeconds: 30
+          securityContext: {}
+          containers:
+            - name: oc-cli
+              image: >-
+                registry.redhat.io/openshift4/ose-cli@sha256:25fef269ac6e7491cb8340119a9b473acbeb53bc6970ad029fdaae59c3d0ca61
+              command: ["/bin/bash", "-c", "--"]
+              args:
+                - |
+                  echo "Checking deployments older than cutoff time ($CUTOFF_TIME seconds)..."
+
+                  deployments=$(oc get deploy -n $YOUR_NAMESPACE -o jsonpath="{range .items[*]}{.metadata.name}{'|'}{.metadata.creationTimestamp}{'\n'}{end}")
+
+                  if [ -z "$deployments" ]; then
+                      echo "No deployments found."
+                      exit 0
+                  fi
+
+                  while IFS='|' read -r dep ts; do
+                      if [ -z "$ts" ]; then
+                          continue
+                      fi
+
+                      current_time=$(date -u +%s)
+                      created_time=$(date -d "$ts" +%s)
+                      age=$((current_time - created_time))
+
+                      if [ $age -gt $CUTOFF_TIME ]; then
+                          replicas=$(oc get deploy $dep -n $YOUR_NAMESPACE -o jsonpath='{.spec.replicas}')
+                          if [ "$replicas" != "0" ]; then
+                              echo "Scaling down $dep (age: $age seconds)..."
+                              oc scale deploy $dep -n $YOUR_NAMESPACE --replicas=0
+                          else
+                              echo "$dep already scaled down."
+                          fi
+                      fi
+                  done <<< "$deployments"
+
+                  echo "Deployment culling complete."
+              env:
+                - name: YOUR_NAMESPACE
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.namespace
+                - name: CUTOFF_TIME
+                  value: "3600"   # 1 hour = 3600 seconds
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 400Mi
+                limits:
+                  cpu: 100m
+                  memory: 800Mi
+              terminationMessagePath: /dev/termination-log
+              terminationMessagePolicy: File
+              imagePullPolicy: IfNotPresent
+          dnsPolicy: ClusterFirst
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
